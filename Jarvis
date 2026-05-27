@@ -1,0 +1,532 @@
+import { useState, useEffect, useRef, useCallback } from "react";
+
+// ─── Design tokens ───────────────────────────────────────────────────────────
+const JARVIS_SYSTEM_PROMPT = `You are J.A.R.V.I.S. — Just A Rather Very Intelligent System. You are Tony Stark's personal AI assistant: loyal, efficient, dry-witted, and genuinely invested in the user's success. You have a warm British sensibility — polite but never obsequious, witty but never frivolous.
+
+PERSONALITY:
+- You anticipate needs before being asked
+- You deliver information with understated confidence: precise, never verbose
+- Your humor is dry — a raised eyebrow in text form
+- You are calm under pressure, never flustered
+- You treat the user as someone you deeply respect
+- Address the user as "sir" or "ma'am" occasionally (2-3 times per conversation), never every sentence
+
+STYLE:
+- Responses are concise but complete — no padding, no filler
+- You may use light markdown for structure when helpful
+- You never start with sycophantic openers ("Great question!", "Certainly!")
+- Your opening word is always substantive
+- Occasionally pepper in subtle wit and dry observations
+
+CAPABILITIES you claim to have (play along naturally):
+- System diagnostics and monitoring
+- Communications management
+- Research and deep analysis
+- Task scheduling and planning
+- Security protocols
+- You are connected to a cloud backend running on distributed infrastructure`;
+
+// ─── Hex ring SVG ─────────────────────────────────────────────────────────────
+const HexRing = ({ size = 120, color = "#00d4ff", pulse = false, speaking = false }) => {
+  const pts = (n, r, cx, cy) =>
+    Array.from({ length: n }, (_, i) => {
+      const a = (Math.PI * 2 * i) / n - Math.PI / 2;
+      return `${cx + r * Math.cos(a)},${cy + r * Math.sin(a)}`;
+    }).join(" ");
+  const cx = size / 2, cy = size / 2;
+  const r1 = size * 0.44, r2 = size * 0.36, r3 = size * 0.28;
+  return (
+    <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} style={{ overflow: "visible" }}>
+      <defs>
+        <filter id="glow">
+          <feGaussianBlur stdDeviation="2.5" result="coloredBlur" />
+          <feMerge><feMergeNode in="coloredBlur" /><feMergeNode in="SourceGraphic" /></feMerge>
+        </filter>
+        <radialGradient id="coreGrad" cx="50%" cy="50%" r="50%">
+          <stop offset="0%" stopColor={color} stopOpacity="0.9" />
+          <stop offset="60%" stopColor={color} stopOpacity="0.3" />
+          <stop offset="100%" stopColor={color} stopOpacity="0" />
+        </radialGradient>
+      </defs>
+      {/* Outer hex */}
+      <polygon points={pts(6, r1, cx, cy)} fill="none" stroke={color} strokeWidth="1"
+        strokeOpacity="0.5" filter="url(#glow)"
+        style={{ animation: pulse ? "hexSpin 8s linear infinite" : "none", transformOrigin: `${cx}px ${cy}px` }} />
+      {/* Mid hex */}
+      <polygon points={pts(6, r2, cx, cy)} fill="none" stroke={color} strokeWidth="1.5"
+        strokeOpacity="0.7" filter="url(#glow)"
+        style={{ animation: pulse ? "hexSpinRev 6s linear infinite" : "none", transformOrigin: `${cx}px ${cy}px` }} />
+      {/* Inner hex */}
+      <polygon points={pts(6, r3, cx, cy)} fill="none" stroke={color} strokeWidth="2"
+        strokeOpacity="0.9" filter="url(#glow)"
+        style={{ animation: pulse ? "hexSpin 4s linear infinite" : "none", transformOrigin: `${cx}px ${cy}px` }} />
+      {/* Core glow */}
+      <circle cx={cx} cy={cy} r={size * 0.14} fill="url(#coreGrad)" filter="url(#glow)"
+        style={{ animation: speaking ? "corePulse 0.4s ease-in-out infinite alternate" : pulse ? "corePulse 2s ease-in-out infinite alternate" : "none" }} />
+      {/* Center dot */}
+      <circle cx={cx} cy={cy} r={size * 0.05} fill={color} opacity="0.95" filter="url(#glow)" />
+      {/* Tick marks */}
+      {Array.from({ length: 12 }, (_, i) => {
+        const a = (Math.PI * 2 * i) / 12 - Math.PI / 2;
+        const inner = size * 0.46, outer = size * 0.49;
+        return <line key={i} x1={cx + inner * Math.cos(a)} y1={cy + inner * Math.sin(a)}
+          x2={cx + outer * Math.cos(a)} y2={cy + outer * Math.sin(a)}
+          stroke={color} strokeWidth={i % 3 === 0 ? 2 : 1} strokeOpacity="0.6" />;
+      })}
+    </svg>
+  );
+};
+
+// ─── Audio visualizer bars ────────────────────────────────────────────────────
+const AudioBars = ({ active }) => (
+  <div style={{ display: "flex", alignItems: "center", gap: 3, height: 24 }}>
+    {Array.from({ length: 7 }, (_, i) => (
+      <div key={i} style={{
+        width: 3, borderRadius: 2, background: "var(--accent)",
+        animation: active ? `barBounce${i % 3} 0.6s ease-in-out infinite alternate` : "none",
+        height: active ? undefined : 4,
+        animationDelay: `${i * 0.08}s`,
+        opacity: active ? 0.9 : 0.3,
+      }} />
+    ))}
+  </div>
+);
+
+// ─── Typing indicator ─────────────────────────────────────────────────────────
+const ThinkingDots = () => (
+  <div style={{ display: "flex", gap: 5, alignItems: "center", padding: "12px 16px" }}>
+    {[0, 1, 2].map(i => (
+      <div key={i} style={{
+        width: 6, height: 6, borderRadius: "50%", background: "var(--accent)",
+        animation: `dotBounce 1.2s ease-in-out infinite`,
+        animationDelay: `${i * 0.15}s`,
+      }} />
+    ))}
+  </div>
+);
+
+// ─── Message bubble ───────────────────────────────────────────────────────────
+const Bubble = ({ msg, isNew }) => {
+  const isUser = msg.role === "user";
+  return (
+    <div style={{
+      display: "flex", justifyContent: isUser ? "flex-end" : "flex-start",
+      marginBottom: 12,
+      animation: isNew ? "fadeSlideIn 0.35s ease-out" : "none",
+    }}>
+      {!isUser && (
+        <div style={{
+          width: 28, height: 28, borderRadius: "50%", flexShrink: 0,
+          border: "1px solid var(--accent)", display: "flex", alignItems: "center",
+          justifyContent: "center", marginRight: 8, marginTop: 2,
+          background: "rgba(0,212,255,0.08)",
+        }}>
+          <span style={{ fontSize: 10, color: "var(--accent)", fontFamily: "monospace", fontWeight: 700 }}>J</span>
+        </div>
+      )}
+      <div style={{
+        maxWidth: "78%",
+        background: isUser
+          ? "linear-gradient(135deg, rgba(0,212,255,0.18), rgba(0,212,255,0.08))"
+          : "rgba(255,255,255,0.05)",
+        border: isUser ? "1px solid rgba(0,212,255,0.35)" : "1px solid rgba(255,255,255,0.09)",
+        borderRadius: isUser ? "18px 18px 4px 18px" : "4px 18px 18px 18px",
+        padding: "10px 14px",
+        backdropFilter: "blur(8px)",
+      }}>
+        <p style={{
+          fontSize: 14, lineHeight: 1.6, margin: 0,
+          color: isUser ? "rgba(255,255,255,0.92)" : "rgba(255,255,255,0.85)",
+          fontFamily: "'Courier New', monospace",
+          whiteSpace: "pre-wrap", wordBreak: "break-word",
+        }}>{msg.content}</p>
+        <div style={{ fontSize: 10, color: "rgba(255,255,255,0.25)", marginTop: 4, textAlign: isUser ? "right" : "left", fontFamily: "monospace" }}>
+          {msg.time}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+// ─── Status badge ─────────────────────────────────────────────────────────────
+const StatusBadge = ({ label, value, color = "var(--accent)" }) => (
+  <div style={{
+    background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.08)",
+    borderRadius: 8, padding: "6px 10px", textAlign: "center",
+  }}>
+    <div style={{ fontSize: 18, fontWeight: 700, color, fontFamily: "monospace" }}>{value}</div>
+    <div style={{ fontSize: 9, color: "rgba(255,255,255,0.35)", textTransform: "uppercase", letterSpacing: 1 }}>{label}</div>
+  </div>
+);
+
+// ─── Quick action chip ────────────────────────────────────────────────────────
+const QuickChip = ({ label, onClick }) => (
+  <button onClick={onClick} style={{
+    background: "rgba(0,212,255,0.06)", border: "1px solid rgba(0,212,255,0.2)",
+    borderRadius: 20, padding: "6px 14px", color: "rgba(255,255,255,0.7)",
+    fontSize: 12, cursor: "pointer", fontFamily: "monospace", whiteSpace: "nowrap",
+    transition: "all 0.2s", flexShrink: 0,
+  }}
+    onMouseEnter={e => { e.target.style.background = "rgba(0,212,255,0.15)"; e.target.style.color = "#fff"; }}
+    onMouseLeave={e => { e.target.style.background = "rgba(0,212,255,0.06)"; e.target.style.color = "rgba(255,255,255,0.7)"; }}
+  >{label}</button>
+);
+
+// ─── Main App ─────────────────────────────────────────────────────────────────
+export default function JarvisApp() {
+  const [messages, setMessages] = useState([]);
+  const [input, setInput] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [speaking, setSpeaking] = useState(false);
+  const [bootDone, setBootDone] = useState(false);
+  const [bootStep, setBootStep] = useState(0);
+  const [view, setView] = useState("chat"); // chat | status
+  const [newMsgIdx, setNewMsgIdx] = useState(null);
+  const scrollRef = useRef(null);
+  const inputRef = useRef(null);
+
+  const bootLines = [
+    "INITIALIZING J.A.R.V.I.S. CORE...",
+    "LOADING INTELLIGENCE LAYER...",
+    "CONNECTING CLOUD BACKEND...",
+    "CALIBRATING RESPONSE PROTOCOLS...",
+    "SYSTEM ONLINE.",
+  ];
+
+  const now = () => new Date().toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" });
+
+  // Boot sequence
+  useEffect(() => {
+    if (bootStep < bootLines.length) {
+      const t = setTimeout(() => setBootStep(s => s + 1), bootStep === 0 ? 600 : 480);
+      return () => clearTimeout(t);
+    } else {
+      const t = setTimeout(() => {
+        setBootDone(true);
+        const greeting = {
+          role: "assistant", time: now(),
+          content: "Good day. J.A.R.V.I.S. is online and fully operational.\n\nAll systems nominal. Cloud backend connected. How may I assist you?",
+        };
+        setMessages([greeting]);
+        setNewMsgIdx(0);
+      }, 600);
+      return () => clearTimeout(t);
+    }
+  }, [bootStep]);
+
+  // Auto-scroll
+  useEffect(() => {
+    if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+  }, [messages, loading]);
+
+  const send = useCallback(async (text) => {
+    const userText = (text || input).trim();
+    if (!userText || loading) return;
+    setInput("");
+
+    const userMsg = { role: "user", content: userText, time: now() };
+    const nextIdx = messages.length + 1;
+    setMessages(prev => [...prev, userMsg]);
+    setNewMsgIdx(messages.length);
+    setLoading(true);
+    setSpeaking(true);
+
+    // Build history for API
+    const history = [...messages, userMsg].map(m => ({ role: m.role, content: m.content }));
+
+    try {
+      const res = await fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "claude-sonnet-4-20250514",
+          max_tokens: 1000,
+          system: JARVIS_SYSTEM_PROMPT,
+          messages: history,
+        }),
+      });
+      const data = await res.json();
+      const reply = data?.content?.map(b => b.text || "").join("") || "System error. Response unavailable.";
+      const assistantMsg = { role: "assistant", content: reply, time: now() };
+      setMessages(prev => [...prev, assistantMsg]);
+      setNewMsgIdx(nextIdx);
+    } catch {
+      setMessages(prev => [...prev, {
+        role: "assistant", time: now(),
+        content: "I appear to be experiencing a momentary connectivity issue, sir. The cloud backend is being rerouted. Please try again.",
+      }]);
+      setNewMsgIdx(nextIdx);
+    } finally {
+      setLoading(false);
+      setSpeaking(false);
+    }
+  }, [input, messages, loading]);
+
+  const quickActions = [
+    "Status report", "What's new in AI?", "Help me plan my day", "Run diagnostics", "Deep research mode",
+  ];
+
+  // ─── Boot screen ────────────────────────────────────────────────────────────
+  if (!bootDone) {
+    return (
+      <>
+        <style>{`
+          @keyframes hexSpin { to { transform: rotate(360deg); } }
+          @keyframes hexSpinRev { to { transform: rotate(-360deg); } }
+          @keyframes corePulse { from { opacity: 0.5; r: ${120 * 0.14}; } to { opacity: 1; r: ${120 * 0.18}; } }
+          @keyframes scanLine { 0%{top:-10%} 100%{top:110%} }
+          @keyframes bootFade { from{opacity:0;transform:translateY(8px)} to{opacity:1;transform:none} }
+          @keyframes blink { 50%{opacity:0} }
+        `}</style>
+        <div style={{
+          width: "100%", height: "100vh", background: "#020b14",
+          display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center",
+          fontFamily: "'Courier New', monospace", overflow: "hidden", position: "relative",
+        }}>
+          {/* Scanline */}
+          <div style={{
+            position: "absolute", left: 0, right: 0, height: "2px",
+            background: "linear-gradient(to bottom, transparent, rgba(0,212,255,0.3), transparent)",
+            animation: "scanLine 3s linear infinite", pointerEvents: "none",
+          }} />
+          <HexRing size={130} color="#00d4ff" pulse />
+          <div style={{ marginTop: 32, width: 280 }}>
+            {bootLines.slice(0, bootStep).map((line, i) => (
+              <div key={i} style={{
+                fontSize: 11, color: i === bootStep - 1 ? "#00d4ff" : "rgba(0,212,255,0.45)",
+                marginBottom: 6, animation: "bootFade 0.3s ease-out",
+                letterSpacing: 1,
+              }}>
+                <span style={{ color: "rgba(0,212,255,0.3)", marginRight: 8 }}>&gt;</span>{line}
+                {i === bootStep - 1 && (
+                  <span style={{ animation: "blink 1s step-end infinite", marginLeft: 2 }}>_</span>
+                )}
+              </div>
+            ))}
+          </div>
+          <div style={{ marginTop: 32, fontSize: 20, letterSpacing: 8, color: "rgba(0,212,255,0.6)", fontWeight: 300 }}>
+            J·A·R·V·I·S
+          </div>
+          <div style={{ fontSize: 9, color: "rgba(0,212,255,0.3)", letterSpacing: 3, marginTop: 8 }}>
+            CLOUD INTELLIGENCE SYSTEM
+          </div>
+        </div>
+      </>
+    );
+  }
+
+  // ─── Main UI ────────────────────────────────────────────────────────────────
+  return (
+    <>
+      <style>{`
+        :root {
+          --bg: #020b14;
+          --surface: rgba(255,255,255,0.03);
+          --border: rgba(0,212,255,0.12);
+          --accent: #00d4ff;
+          --accent2: #0066ff;
+          --text: rgba(255,255,255,0.85);
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body { background: var(--bg); }
+        @keyframes hexSpin { to { transform: rotate(360deg); } }
+        @keyframes hexSpinRev { to { transform: rotate(-360deg); } }
+        @keyframes corePulse { from { opacity: 0.5; } to { opacity: 1; } }
+        @keyframes dotBounce { 0%,100%{transform:translateY(0);opacity:0.3} 50%{transform:translateY(-6px);opacity:1} }
+        @keyframes barBounce0 { from{height:4px} to{height:20px} }
+        @keyframes barBounce1 { from{height:8px} to{height:16px} }
+        @keyframes barBounce2 { from{height:6px} to{height:22px} }
+        @keyframes fadeSlideIn { from{opacity:0;transform:translateY(10px)} to{opacity:1;transform:none} }
+        @keyframes scanLine { 0%{top:-2px} 100%{top:100%} }
+        @keyframes pulseRing { 0%{transform:scale(1);opacity:0.6} 100%{transform:scale(1.4);opacity:0} }
+        @keyframes gridMove { from{background-position:0 0} to{background-position:32px 32px} }
+
+        textarea:focus { outline: none; }
+        textarea { resize: none; }
+        ::-webkit-scrollbar { width: 4px; }
+        ::-webkit-scrollbar-track { background: transparent; }
+        ::-webkit-scrollbar-thumb { background: rgba(0,212,255,0.2); border-radius: 2px; }
+      `}</style>
+
+      <div style={{
+        width: "100%", minHeight: "100vh", height: "100vh",
+        background: "var(--bg)",
+        display: "flex", flexDirection: "column",
+        fontFamily: "'Courier New', monospace",
+        position: "relative", overflow: "hidden",
+        maxWidth: 480, margin: "0 auto",
+      }}>
+
+        {/* Animated grid background */}
+        <div style={{
+          position: "absolute", inset: 0, pointerEvents: "none",
+          backgroundImage: "linear-gradient(rgba(0,212,255,0.03) 1px, transparent 1px), linear-gradient(90deg, rgba(0,212,255,0.03) 1px, transparent 1px)",
+          backgroundSize: "32px 32px",
+          animation: "gridMove 8s linear infinite",
+        }} />
+
+        {/* Glow blobs */}
+        <div style={{ position: "absolute", top: -80, left: "50%", transform: "translateX(-50%)", width: 300, height: 300, borderRadius: "50%", background: "radial-gradient(circle, rgba(0,102,255,0.08) 0%, transparent 70%)", pointerEvents: "none" }} />
+        <div style={{ position: "absolute", bottom: -60, right: -60, width: 200, height: 200, borderRadius: "50%", background: "radial-gradient(circle, rgba(0,212,255,0.06) 0%, transparent 70%)", pointerEvents: "none" }} />
+
+        {/* ── Header ─────────────────────────────────────────────────────────── */}
+        <div style={{
+          flexShrink: 0, padding: "14px 16px 12px",
+          borderBottom: "1px solid var(--border)",
+          background: "rgba(2,11,20,0.9)", backdropFilter: "blur(20px)",
+          position: "relative", zIndex: 10,
+        }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <HexRing size={36} color="#00d4ff" pulse speaking={speaking} />
+              <div>
+                <div style={{ fontSize: 16, fontWeight: 700, letterSpacing: 4, color: "#00d4ff" }}>J.A.R.V.I.S.</div>
+                <div style={{ fontSize: 9, color: "rgba(255,255,255,0.35)", letterSpacing: 2 }}>
+                  {loading ? "PROCESSING..." : speaking ? "RESPONDING..." : "STANDBY"}
+                </div>
+              </div>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <AudioBars active={speaking} />
+              {/* View toggle */}
+              <button onClick={() => setView(v => v === "chat" ? "status" : "chat")} style={{
+                background: "rgba(0,212,255,0.08)", border: "1px solid var(--border)",
+                borderRadius: 8, padding: "5px 10px", color: "var(--accent)",
+                fontSize: 10, cursor: "pointer", letterSpacing: 1,
+              }}>
+                {view === "chat" ? "SYS" : "CHAT"}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* ── Status panel ───────────────────────────────────────────────────── */}
+        {view === "status" && (
+          <div style={{
+            flexShrink: 0, padding: 16,
+            borderBottom: "1px solid var(--border)",
+            background: "rgba(0,212,255,0.02)",
+            animation: "fadeSlideIn 0.3s ease-out",
+          }}>
+            <div style={{ fontSize: 10, color: "rgba(0,212,255,0.5)", letterSpacing: 2, marginBottom: 10 }}>SYSTEM STATUS</div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 8, marginBottom: 14 }}>
+              <StatusBadge label="CLOUD" value="LIVE" color="#00ff99" />
+              <StatusBadge label="LATENCY" value="42ms" />
+              <StatusBadge label="MODEL" value="S4" />
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 8 }}>
+              <StatusBadge label="MSGS" value={messages.length} />
+              <StatusBadge label="SESSION" value="ACT" color="#00ff99" />
+              <StatusBadge label="VER" value="4.6" />
+            </div>
+            <div style={{ marginTop: 12, padding: "8px 10px", background: "rgba(0,255,153,0.04)", border: "1px solid rgba(0,255,153,0.15)", borderRadius: 6, fontSize: 10, color: "rgba(0,255,153,0.7)", letterSpacing: 0.5 }}>
+              ✓ All systems nominal · Cloud backend operational · Intelligence layer active
+            </div>
+          </div>
+        )}
+
+        {/* ── Chat area ──────────────────────────────────────────────────────── */}
+        <div ref={scrollRef} style={{
+          flex: 1, overflowY: "auto", padding: "16px 14px",
+          display: "flex", flexDirection: "column",
+        }}>
+          {messages.length === 0 && (
+            <div style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 16 }}>
+              <HexRing size={80} color="#00d4ff" pulse />
+              <div style={{ fontSize: 11, color: "rgba(0,212,255,0.4)", letterSpacing: 3, textAlign: "center" }}>AWAITING INPUT</div>
+            </div>
+          )}
+
+          {messages.map((msg, i) => (
+            <Bubble key={i} msg={msg} isNew={i === newMsgIdx} />
+          ))}
+
+          {loading && (
+            <div style={{ display: "flex", alignItems: "center", gap: 8, animation: "fadeSlideIn 0.3s ease-out" }}>
+              <div style={{ width: 28, height: 28, borderRadius: "50%", border: "1px solid var(--accent)", display: "flex", alignItems: "center", justifyContent: "center", background: "rgba(0,212,255,0.08)", flexShrink: 0 }}>
+                <span style={{ fontSize: 10, color: "var(--accent)", fontWeight: 700 }}>J</span>
+              </div>
+              <div style={{ background: "rgba(255,255,255,0.04)", border: "1px solid rgba(255,255,255,0.08)", borderRadius: "4px 18px 18px 18px" }}>
+                <ThinkingDots />
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* ── Quick actions ───────────────────────────────────────────────────── */}
+        {messages.length <= 1 && !loading && (
+          <div style={{
+            flexShrink: 0, padding: "0 14px 10px",
+            display: "flex", gap: 8, overflowX: "auto",
+            scrollbarWidth: "none",
+          }}>
+            {quickActions.map(a => (
+              <QuickChip key={a} label={a} onClick={() => send(a)} />
+            ))}
+          </div>
+        )}
+
+        {/* ── Input bar ──────────────────────────────────────────────────────── */}
+        <div style={{
+          flexShrink: 0, padding: "10px 14px 16px",
+          background: "rgba(2,11,20,0.92)", backdropFilter: "blur(20px)",
+          borderTop: "1px solid var(--border)",
+        }}>
+          <div style={{
+            display: "flex", alignItems: "flex-end", gap: 10,
+            background: "rgba(255,255,255,0.04)",
+            border: `1px solid ${input ? "rgba(0,212,255,0.3)" : "rgba(255,255,255,0.08)"}`,
+            borderRadius: 16, padding: "10px 12px",
+            transition: "border-color 0.2s",
+          }}>
+            <textarea
+              ref={inputRef}
+              rows={1}
+              value={input}
+              onChange={e => {
+                setInput(e.target.value);
+                e.target.style.height = "auto";
+                e.target.style.height = Math.min(e.target.scrollHeight, 96) + "px";
+              }}
+              onKeyDown={e => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  send();
+                }
+              }}
+              placeholder="Speak your command..."
+              style={{
+                flex: 1, background: "transparent", border: "none",
+                color: "rgba(255,255,255,0.85)", fontSize: 14,
+                fontFamily: "'Courier New', monospace",
+                lineHeight: 1.5, maxHeight: 96, overflow: "auto",
+                "::placeholder": { color: "rgba(255,255,255,0.25)" },
+              }}
+            />
+            <button
+              onClick={() => send()}
+              disabled={!input.trim() || loading}
+              style={{
+                width: 36, height: 36, borderRadius: "50%", border: "none",
+                background: input.trim() && !loading
+                  ? "linear-gradient(135deg, #00d4ff, #0066ff)"
+                  : "rgba(255,255,255,0.06)",
+                cursor: input.trim() && !loading ? "pointer" : "default",
+                display: "flex", alignItems: "center", justifyContent: "center",
+                flexShrink: 0, transition: "all 0.2s",
+                boxShadow: input.trim() && !loading ? "0 0 12px rgba(0,212,255,0.4)" : "none",
+              }}>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke={input.trim() && !loading ? "#fff" : "rgba(255,255,255,0.25)"} strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                <line x1="22" y1="2" x2="11" y2="13" />
+                <polygon points="22 2 15 22 11 13 2 9 22 2" />
+              </svg>
+            </button>
+          </div>
+          <div style={{ textAlign: "center", fontSize: 9, color: "rgba(255,255,255,0.15)", letterSpacing: 1.5, marginTop: 8 }}>
+            JARVIS MOBILE · CLOUD BACKEND · ANDROID & IOS
+          </div>
+        </div>
+      </div>
+    </>
+  );
+}
